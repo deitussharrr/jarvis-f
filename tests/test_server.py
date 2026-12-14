@@ -33,6 +33,100 @@ def auth(token):
     return {"Authorization": f"Bearer {token}"}
 
 
+def test_email_registration_and_login_are_normalized(client):
+    registered = client.post(
+        "/api/auth/register",
+        json={"email": "  WOMEN.Style@Example.com  ", "password": "secure-style-password"},
+    )
+    assert registered.status_code == 201
+
+    login = client.post(
+        "/api/auth/login",
+        json={"email": "women.style@example.com", "password": "secure-style-password"},
+    )
+    assert login.status_code == 200
+    assert login.json()["access_token"]
+
+
+def test_email_registration_rejects_duplicate_and_short_password(client):
+    first = client.post(
+        "/api/auth/register",
+        json={"email": "duplicate@example.com", "password": "secure-style-password"},
+    )
+    duplicate = client.post(
+        "/api/auth/register",
+        json={"email": "DUPLICATE@example.com", "password": "another-secure-password"},
+    )
+    short = client.post(
+        "/api/auth/register",
+        json={"email": "short@example.com", "password": "short"},
+    )
+
+    assert first.status_code == 201
+    assert duplicate.status_code == 409
+    assert short.status_code == 422
+
+
+def test_google_authorization_login_redirect_contains_state(client, monkeypatch):
+    monkeypatch.setenv("GOOGLE_CLIENT_ID", "google-client-id")
+    monkeypatch.setenv("BACKEND_URL", "https://jarvis-api.luxera.digital")
+
+    response = client.get("/api/auth/google/login", follow_redirects=False)
+
+    assert response.status_code == 302
+    assert response.headers["location"].startswith("https://accounts.google.com/o/oauth2/v2/auth?")
+    assert "redirect_uri=https%3A%2F%2Fjarvis-api.luxera.digital%2Fapi%2Fauth%2Fgoogle%2Fcallback" in response.headers["location"]
+    assert "google_oauth_state" in response.cookies
+
+
+def test_google_authorization_callback_rejects_invalid_state(client, monkeypatch):
+    monkeypatch.setenv("FRONTEND_URL", "https://jarvis.luxera.digital")
+
+    response = client.get(
+        "/api/auth/google/callback?code=test-code&state=wrong-state",
+        cookies={"google_oauth_state": "correct-state"},
+        follow_redirects=False,
+    )
+
+    assert response.status_code == 302
+    assert response.headers["location"].startswith("https://jarvis.luxera.digital/?error=")
+
+
+def test_google_login_creates_account_and_reuses_it(client, monkeypatch):
+    monkeypatch.setattr(
+        server,
+        "verify_google_id_token",
+        lambda _credential: ("google-user@example.com", "google-subject-123"),
+    )
+
+    first = client.post("/api/auth/google", json={"credential": "verified-google-token"})
+    second = client.post("/api/auth/google", json={"credential": "verified-google-token"})
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert first.json()["access_token"]
+    assert first.json()["user"]["email"] == "google-user@example.com"
+    assert first.json()["user"]["id"] == second.json()["user"]["id"]
+
+
+def test_google_login_links_existing_email_account(client, monkeypatch):
+    local_token = register(client, "linked-google@example.com")
+    monkeypatch.setattr(
+        server,
+        "verify_google_id_token",
+        lambda _credential: ("linked-google@example.com", "google-subject-linked"),
+    )
+
+    google = client.post("/api/auth/google", json={"credential": "verified-google-token"})
+
+    assert google.status_code == 200
+    profile = client.get("/api/profile", headers=auth(local_token))
+    assert profile.status_code == 200
+    google_profile = client.get("/api/profile", headers=auth(google.json()["access_token"]))
+    assert google_profile.status_code == 200
+    assert google_profile.json()["city"] == profile.json()["city"]
+
+
 def make_looks(prices=(500, 700, 900)):
     return {
         "looks": [
@@ -127,7 +221,7 @@ def test_unillustrated_user_pins_receive_portrait_fallback_and_source(client):
 
     pins = client.get("/api/inspiration-pins", headers=auth(token)).json()["pins"]
 
-    assert "image.pollinations.ai/prompt/" in pins[0]["image_url"]
+    assert pins[0]["image_url"] == ""
     assert "pinterest.com/search/pins" in pins[0]["source_url"]
 
 
@@ -189,40 +283,23 @@ def test_fetch_outfit_inspiration_prefers_pinterest_serp_results(monkeypatch):
 
 def test_fetch_outfit_inspiration_falls_back_to_google_images(monkeypatch):
     monkeypatch.setenv("SERPAPI_KEY", "test-serp-key")
-    requested_engines = []
 
-    class FakeResponse:
-        def __init__(self, data):
-            self.data = data
-
+    class EmptyResponse:
         def raise_for_status(self):
             return None
 
         def json(self):
-            return self.data
+            return {"pinterest_results": []}
 
-    def fake_get(_url, params, **_kwargs):
-        requested_engines.append(params["engine"])
-        if params["engine"] == "pinterest":
-            return FakeResponse({"pinterest_results": []})
-        return FakeResponse({"images_results": [{
-            "title": "Google editorial outfit",
-            "original": "https://images.example.com/google.jpg",
-            "link": "https://fashion.example.com/look",
-        }]})
-
-    monkeypatch.setattr(server.httpx, "get", fake_get)
+    monkeypatch.setattr(server.httpx, "get", lambda *_args, **_kwargs: EmptyResponse())
 
     results = server.fetch_outfit_inspiration("editorial linen outfit")
 
-    assert requested_engines == ["pinterest", "google_images"]
-    assert results[0]["provider"] == "Google Images"
-    assert results[0]["source_url"] == "https://fashion.example.com/look"
+    assert results == []
 
 
-def test_fetch_outfit_inspiration_uses_editorial_image_fallback(monkeypatch):
+def test_fetch_outfit_inspiration_uses_only_pinterest(monkeypatch):
     monkeypatch.delenv("SERPAPI_KEY", raising=False)
-    monkeypatch.delenv("PEXELS_API_KEY", raising=False)
 
     def unavailable(*_args, **_kwargs):
         raise server.httpx.ConnectError("network unavailable")
@@ -231,8 +308,7 @@ def test_fetch_outfit_inspiration_uses_editorial_image_fallback(monkeypatch):
 
     results = server.fetch_outfit_inspiration("soft tailoring")
 
-    assert "image.pollinations.ai/prompt/" in results[0]["image_url"]
-    assert "pinterest.com/search/pins" in results[0]["source_url"]
+    assert results == []
 
 
 def test_private_records_cannot_be_deleted_by_another_user(client):

@@ -1,4 +1,4 @@
-const API_ORIGIN = import.meta.env.VITE_API_URL || "http://localhost:8001";
+export const API_ORIGIN = import.meta.env.VITE_API_URL || "http://localhost:8001";
 
 export async function api(path, { token, ...options } = {}) {
   const headers = new Headers(options.headers || {});

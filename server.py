@@ -9,18 +9,19 @@ import os
 import re
 import secrets
 import sqlite3
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional
-from urllib.parse import quote_plus, urlparse
+from urllib.parse import quote_plus, urlencode, urlparse
 
 import httpx
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, RedirectResponse
 from pydantic import BaseModel, Field
 from PIL import Image, UnidentifiedImageError
 
@@ -61,6 +62,10 @@ class RegisterRequest(BaseModel):
 class LoginRequest(BaseModel):
     email: str
     password: str
+
+
+class GoogleLoginRequest(BaseModel):
+    credential: str = Field(min_length=1)
 
 
 class ProfileUpdate(BaseModel):
@@ -129,9 +134,16 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(title="JARVIS — Your Personal Stylist", version="1.0.0", lifespan=lifespan)
 logger = logging.getLogger("jarvis.api")
+allowed_origins = [
+    "https://jarvis.luxera.digital",
+    "http://localhost:4173",
+    "http://localhost:5173",
+    "https://jarvis-api.luxera.digital",
+    "http://localhost:8001",
+]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_origins=allowed_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -211,6 +223,12 @@ def init_db():
             CREATE INDEX IF NOT EXISTS saved_looks_user_idx ON saved_looks(user_id);
             """
         )
+        columns = {row["name"] for row in connection.execute("PRAGMA table_info(users)").fetchall()}
+        if "google_sub" not in columns:
+            connection.execute("ALTER TABLE users ADD COLUMN google_sub TEXT")
+            connection.execute("CREATE UNIQUE INDEX IF NOT EXISTS users_google_sub_idx ON users(google_sub)")
+        if "oauth_provider" not in columns:
+            connection.execute("ALTER TABLE users ADD COLUMN oauth_provider TEXT")
 
 
 def now_utc():
@@ -229,9 +247,14 @@ def hash_password(password: str, salt: Optional[bytes] = None) -> str:
 
 
 def verify_password(password: str, encoded: str) -> bool:
-    salt_hex, digest_hex = encoded.split(":", 1)
-    candidate = hash_password(password, bytes.fromhex(salt_hex)).split(":", 1)[1]
-    return hmac.compare_digest(candidate, digest_hex)
+    if ":" not in encoded:
+        return False
+    try:
+        salt_hex, digest_hex = encoded.split(":", 1)
+        candidate = hash_password(password, bytes.fromhex(salt_hex)).split(":", 1)[1]
+        return hmac.compare_digest(candidate, digest_hex)
+    except (ValueError, AttributeError):
+        return False
 
 
 def create_session(user_id: str):
@@ -473,114 +496,69 @@ def _inspiration_result(title: str, image_url: str, source_url: str, provider: s
 
 
 def fallback_inspiration_image(query: str):
-    query = " ".join(query.split())[:240] or "editorial fashion outfit"
-    encoded_query = quote_plus(f"{query}, full-body fashion editorial photograph, portrait 3:4")
-    return f"https://image.pollinations.ai/prompt/{encoded_query}?width=900&height=1200&nologo=true&safe=true"
+    return ""
 
 
 def fetch_outfit_inspiration(query: str):
-    """Fetch external editorial outfit images, returning a generated fallback if providers fail."""
-    query = " ".join(query.split())[:240] or "editorial fashion outfit"
+    """Return women's fashion inspiration only from Pinterest."""
+    query = " ".join(query.split())[:240] or "women fashion outfit"
+    pinterest_query = f"{query} women's outfit"
     serpapi_key = os.getenv("SERPAPI_KEY")
 
     if serpapi_key:
-        for engine in ("pinterest", "google_images"):
-            try:
-                response = httpx.get(
-                    "https://serpapi.com/search.json",
-                    params={"engine": engine, "q": query, "api_key": serpapi_key, "num": 12},
-                    timeout=5.0,
-                )
-                response.raise_for_status()
-                data = response.json()
-                if not isinstance(data, dict):
-                    continue
-                entries = data.get("pinterest_results" if engine == "pinterest" else "images_results", [])
-                if not isinstance(entries, list):
-                    continue
-                results = []
-                for entry in entries:
-                    if not isinstance(entry, dict):
-                        continue
-                    result = _inspiration_result(
-                        str(entry.get("title") or entry.get("name") or query),
-                        str(entry.get("image_url") or entry.get("original") or entry.get("thumbnail") or ""),
-                        str(entry.get("link") or entry.get("pin_url") or entry.get("source") or ""),
-                        "Pinterest" if engine == "pinterest" else "Google Images",
-                    )
-                    if result:
-                        results.append(result)
-                if results:
-                    return results[:12]
-            except (httpx.HTTPError, ValueError, TypeError):
-                logger.warning("SerpApi %s image search failed.", engine)
-
-    pexels_key = os.getenv("PEXELS_API_KEY")
-    if pexels_key:
         try:
             response = httpx.get(
-                "https://api.pexels.com/v1/search",
-                params={"query": f"{query} fashion outfit editorial", "per_page": 12, "orientation": "portrait"},
-                headers={"Authorization": pexels_key},
-                timeout=5.0,
+                "https://serpapi.com/search.json",
+                params={"engine": "pinterest", "q": pinterest_query, "api_key": serpapi_key, "num": 12},
+                timeout=7.0,
             )
             response.raise_for_status()
             data = response.json()
-            photos = data.get("photos", []) if isinstance(data, dict) else []
-            if not isinstance(photos, list):
-                photos = []
+            entries = data.get("pinterest_results", []) if isinstance(data, dict) else []
             results = []
-            for photo in photos:
-                src = photo.get("src", {}) if isinstance(photo, dict) else {}
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
                 result = _inspiration_result(
-                    str(photo.get("alt") or query),
-                    str(src.get("portrait") or src.get("large2x") or src.get("large") or ""),
-                    str(photo.get("url") or ""),
-                    "Pexels",
+                    str(entry.get("title") or entry.get("name") or query),
+                    str(entry.get("image_url") or entry.get("original") or entry.get("thumbnail") or ""),
+                    str(entry.get("link") or entry.get("pin_url") or entry.get("source") or ""),
+                    "Pinterest",
                 )
                 if result:
                     results.append(result)
             if results:
                 return results[:12]
         except (httpx.HTTPError, ValueError, TypeError):
-            logger.warning("Pexels image search failed.")
+            logger.warning("SerpApi Pinterest image search failed.")
 
     try:
         response = httpx.get(
-            "https://unsplash.com/napi/search/photos",
-            params={"query": f"{query} outfit fashion editorial", "per_page": 12},
+            "https://www.pinterest.com/search/pins/",
+            params={"q": pinterest_query},
             headers={"Accept": "application/json", "User-Agent": "JARVIS-Stylist/1.0"},
-            timeout=4.0,
+            timeout=7.0,
         )
         response.raise_for_status()
-        data = response.json()
-        photos = data.get("results", []) if isinstance(data, dict) else []
-        if not isinstance(photos, list):
-            photos = []
+        html = getattr(response, "text", "")
         results = []
-        for photo in photos:
-            urls = photo.get("urls", {}) if isinstance(photo, dict) else {}
-            links = photo.get("links", {}) if isinstance(photo, dict) else {}
+        image_urls = re.findall(r'https://i\.pinimg\.com/(?:originals|[0-9]+x)/[^"\\<>]+', html)
+        pin_urls = re.findall(r'https://www\.pinterest\.com/pin/[0-9]+/?', html)
+        for index, image_url in enumerate(dict.fromkeys(image_urls)):
             result = _inspiration_result(
-                str(photo.get("alt_description") or photo.get("description") or query),
-                str(urls.get("regular") or urls.get("full") or ""),
-                str(links.get("html") or ""),
-                "Unsplash",
+                f"{query} — women's Pinterest inspiration",
+                image_url.replace("\\u002F", "/").replace("\\/", "/"),
+                pin_urls[index] if index < len(pin_urls) else f"https://www.pinterest.com/search/pins/?q={quote_plus(pinterest_query)}",
+                "Pinterest",
             )
             if result:
                 results.append(result)
         if results:
             return results[:12]
     except (httpx.HTTPError, ValueError, TypeError):
-        logger.warning("Unsplash image search failed.")
+        logger.warning("Pinterest public search failed.")
 
-    pinterest_url = f"https://www.pinterest.com/search/pins/?q={quote_plus(query)}"
-    return [{
-        "title": f"{query} — editorial lookbook",
-        "image_url": fallback_inspiration_image(query),
-        "source_url": pinterest_url,
-        "provider": "Editorial lookbook",
-    }]
+    return []
 
 
 def row_to_dict(row):
@@ -597,6 +575,8 @@ def register(body: RegisterRequest):
     email = body.email.strip().lower()
     if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
         raise HTTPException(status_code=422, detail="Enter a valid email address.")
+    if len(body.password) < 8:
+        raise HTTPException(status_code=422, detail="Password must be at least 8 characters.")
     user_id = uuid.uuid4().hex
     try:
         with database() as connection:
@@ -617,10 +597,11 @@ def register(body: RegisterRequest):
 
 @app.post("/api/auth/login")
 def login(body: LoginRequest):
+    email = body.email.strip().lower()
     with database() as connection:
         user = connection.execute(
             "SELECT id, email, password_hash FROM users WHERE email = ? COLLATE NOCASE",
-            (body.email.strip(),),
+            (email,),
         ).fetchone()
     if not user or not verify_password(body.password, user["password_hash"]):
         raise HTTPException(status_code=401, detail="Email or password is incorrect.")
@@ -630,6 +611,205 @@ def login(body: LoginRequest):
         "token_type": "bearer",
         "expires_at": expires_at,
         "user": {"id": user["id"], "email": user["email"]},
+    }
+
+
+def google_oauth_urls():
+    backend_url = os.getenv("BACKEND_URL", "http://localhost:8001").strip().rstrip("/")
+    frontend_url = os.getenv("FRONTEND_URL", "http://localhost:4173").strip().rstrip("/")
+    client_id = os.getenv("GOOGLE_CLIENT_ID", "").strip()
+    client_secret = os.getenv("GOOGLE_CLIENT_SECRET", "").strip()
+    return backend_url, frontend_url, client_id, client_secret
+
+
+@app.get("/api/auth/google/login")
+def google_authorization_login(request: Request):
+    backend_url, _frontend_url, client_id, _client_secret = google_oauth_urls()
+    if not client_id:
+        raise HTTPException(status_code=503, detail="Google login is not configured.")
+
+    state = secrets.token_urlsafe(32)
+    redirect_uri = f"{backend_url}/api/auth/google/callback"
+    authorization_url = "https://accounts.google.com/o/oauth2/v2/auth?" + urlencode({
+        "client_id": client_id,
+        "redirect_uri": redirect_uri,
+        "response_type": "code",
+        "scope": "openid email profile",
+        "access_type": "offline",
+        "prompt": "select_account",
+        "state": state,
+    })
+    response = RedirectResponse(url=authorization_url, status_code=302)
+    response.set_cookie(
+        "google_oauth_state",
+        state,
+        max_age=600,
+        httponly=True,
+        secure=backend_url.startswith("https://"),
+        samesite="lax",
+    )
+    return response
+
+
+@app.get("/api/auth/google/callback")
+async def google_authorization_callback(request: Request, code: Optional[str] = None, state: Optional[str] = None, error: Optional[str] = None):
+    backend_url, frontend_url, client_id, client_secret = google_oauth_urls()
+    redirect_home = f"{frontend_url}/"
+
+    def oauth_error(message: str):
+        return RedirectResponse(
+            url=f"{redirect_home.rstrip('/')}/?error={quote_plus(message)}",
+            status_code=302,
+        )
+
+    saved_state = request.cookies.get("google_oauth_state")
+    if error or not code or not state or not saved_state or not hmac.compare_digest(state, saved_state):
+        response = oauth_error("Google authentication failed")
+        response.delete_cookie("google_oauth_state", httponly=True, samesite="lax")
+        return response
+    if not client_id or not client_secret:
+        response = oauth_error("Google login is not configured")
+        response.delete_cookie("google_oauth_state", httponly=True, samesite="lax")
+        return response
+
+    redirect_uri = f"{backend_url}/api/auth/google/callback"
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            token_response = await client.post(
+                "https://oauth2.googleapis.com/token",
+                data={
+                    "code": code,
+                    "client_id": client_id,
+                    "client_secret": client_secret,
+                    "redirect_uri": redirect_uri,
+                    "grant_type": "authorization_code",
+                },
+            )
+            token_response.raise_for_status()
+            token_payload = token_response.json()
+            access_token = token_payload.get("access_token")
+            if not access_token:
+                raise ValueError("Google did not return an access token")
+
+            profile_response = await client.get(
+                "https://www.googleapis.com/oauth2/v3/userinfo",
+                headers={"Authorization": f"Bearer {access_token}"},
+            )
+            profile_response.raise_for_status()
+            google_profile = profile_response.json()
+    except (httpx.HTTPError, json.JSONDecodeError, ValueError):
+        response = oauth_error("Google authentication could not be completed")
+        response.delete_cookie("google_oauth_state", httponly=True, samesite="lax")
+        return response
+
+    email = str(google_profile.get("email", "")).strip().lower()
+    google_sub = str(google_profile.get("sub", "")).strip()
+    if not google_sub or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+        response = oauth_error("Google did not return a valid account")
+        response.delete_cookie("google_oauth_state", httponly=True, samesite="lax")
+        return response
+    if not google_profile.get("email_verified", False):
+        response = oauth_error("Google account email is not verified")
+        response.delete_cookie("google_oauth_state", httponly=True, samesite="lax")
+        return response
+
+    with database() as connection:
+        user = connection.execute(
+            "SELECT id, email, google_sub FROM users WHERE google_sub = ?",
+            (google_sub,),
+        ).fetchone()
+        if not user:
+            user = connection.execute(
+                "SELECT id, email, google_sub FROM users WHERE email = ? COLLATE NOCASE",
+                (email,),
+            ).fetchone()
+        if user:
+            connection.execute(
+                "UPDATE users SET google_sub = ?, oauth_provider = ? WHERE id = ?",
+                (google_sub, "google", user["id"]),
+            )
+            user_id = user["id"]
+        else:
+            user_id = uuid.uuid4().hex
+            unusable_password = f"oauth-disabled:{secrets.token_urlsafe(32)}"
+            connection.execute(
+                "INSERT INTO users (id, email, password_hash, google_sub, oauth_provider, profile_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (user_id, email, unusable_password, google_sub, "google", json.dumps(DEFAULT_PROFILE), now_utc()),
+            )
+
+    session_token, _expires_at = create_session(user_id)
+    response = RedirectResponse(
+        url=f"{frontend_url}/#token={quote_plus(session_token)}",
+        status_code=302,
+    )
+    response.delete_cookie("google_oauth_state", httponly=True, samesite="lax")
+    return response
+
+
+def verify_google_id_token(credential: str):
+    client_id = os.getenv("GOOGLE_CLIENT_ID", "").strip()
+    if not client_id:
+        raise HTTPException(status_code=503, detail="Google login is not configured.")
+    try:
+        response = httpx.get(
+            "https://oauth2.googleapis.com/tokeninfo",
+            params={"id_token": credential},
+            timeout=5.0,
+        )
+        response.raise_for_status()
+        payload = response.json()
+    except (httpx.HTTPError, json.JSONDecodeError) as error:
+        raise HTTPException(status_code=401, detail="Google login could not be verified.") from error
+    if payload.get("aud") != client_id:
+        raise HTTPException(status_code=401, detail="Google login was issued for another application.")
+    if payload.get("iss") not in {"accounts.google.com", "https://accounts.google.com"}:
+        raise HTTPException(status_code=401, detail="Google login has an invalid issuer.")
+    try:
+        expires_at = int(payload["exp"])
+    except (KeyError, TypeError, ValueError) as error:
+        raise HTTPException(status_code=401, detail="Google login has no valid expiration.") from error
+    if expires_at <= int(time.time()):
+        raise HTTPException(status_code=401, detail="Google login has expired.")
+    if str(payload.get("email_verified", "")).lower() not in {"true", "1"}:
+        raise HTTPException(status_code=401, detail="Google account email is not verified.")
+    email = str(payload.get("email", "")).strip().lower()
+    sub = str(payload.get("sub", "")).strip()
+    if not sub or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+        raise HTTPException(status_code=401, detail="Google login did not provide a valid account.")
+    return email, sub
+
+
+@app.post("/api/auth/google")
+def google_login(body: GoogleLoginRequest):
+    email, google_sub = verify_google_id_token(body.credential)
+    with database() as connection:
+        user = connection.execute(
+            "SELECT id, email, google_sub FROM users WHERE google_sub = ?",
+            (google_sub,),
+        ).fetchone()
+        if not user:
+            user = connection.execute(
+                "SELECT id, email, google_sub FROM users WHERE email = ? COLLATE NOCASE",
+                (email,),
+            ).fetchone()
+            if user:
+                connection.execute(
+                    "UPDATE users SET google_sub = ? WHERE id = ?",
+                    (google_sub, user["id"]),
+                )
+            else:
+                user_id = uuid.uuid4().hex
+                connection.execute(
+                    "INSERT INTO users (id, email, password_hash, google_sub, profile_json, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                    (user_id, email, "", google_sub, json.dumps(DEFAULT_PROFILE), now_utc()),
+                )
+                user = {"id": user_id, "email": email}
+    token, expires_at = create_session(user["id"])
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "expires_at": expires_at,
+        "user": {"id": user["id"], "email": email},
     }
 
 
@@ -677,6 +857,7 @@ def assistant_chat(body: AssistantChatRequest, user: dict = Depends(current_user
         raise HTTPException(status_code=413, detail="Result context is too large to narrate.")
     prompt = f"""
 You are Jessica, the user's warm, candid, voice-guided personal stylist and best friend.
+You serve women exclusively and should use women's fashion, fit, styling, and wardrobe language.
 Speak naturally, use the user's name only if they shared one, and keep reply_text under 75 words.
 Guide the user one decision at a time when they ask for a walkthrough. Ask one clear next question; do not jump ahead.
 Use the supplied conversation and profile, but never claim that a shopping order or profile edit succeeded unless the requested UI action can perform it.
@@ -727,13 +908,14 @@ User's latest message: {body.message}
         audio = generate_jessica_audio(reply_text)
     except Exception as error:
         logger.exception("ElevenLabs assistant voice generation failed")
-        raise HTTPException(status_code=502, detail="Jessica's voice response could not be generated. Check provider configuration and try again.") from error
-    audio_id = save_media(user["id"], audio, "audio/mpeg", ".mp3")
+        audio_id = None
+    else:
+        audio_id = save_media(user["id"], audio, "audio/mpeg", ".mp3")
     return {
         "reply_text": reply_text,
         "ui_action": ui_action,
         "quick_replies": quick_replies,
-        "audio_url": f"/api/media/{audio_id}",
+        "audio_url": f"/api/media/{audio_id}" if audio_id else None,
     }
 
 
@@ -743,6 +925,7 @@ def style_me(body: StyleRequest, user: dict = Depends(current_user)):
     preferences = body.preferences if body.preferences is not None else saved["fit_preferences"]
     prompt = f"""
 Create exactly three complete, distinct, shoppable outfit looks in JSON.
+This app is exclusively for women. Every look must be women’s fashion and suitable for a woman.
 Occasion: {body.occasion}
 Aesthetic: {body.aesthetic}
 Maximum total budget: INR {body.budget_inr}, including every listed item.
@@ -762,7 +945,7 @@ Use weather-appropriate fabrics and actionable styling notes. Do not invent prod
     payload = parse_model_json(raw)
     looks = validate_style_looks(payload, body.budget_inr)
     search_queries = [
-        f"{look['name']} {look['aesthetic']} {body.occasion} outfit {body.city}"
+        f"{look['name']} {look['aesthetic']} women's {body.occasion} outfit {body.city}"
         for look in looks
     ]
     with ThreadPoolExecutor(max_workers=3) as executor:
@@ -801,6 +984,7 @@ async def outfit_check(
     profile = profile_for(user["id"])
     prompt = f"""
 Review this outfit as {mode_names[mode_key]}. User location/weather: {profile['city']}, {profile['weather']}.
+This app is exclusively for women. Review the outfit as women’s fashion.
 Fit preferences: {profile['fit_preferences']}.
 Return ONLY valid JSON with this shape:
 {{"verdict":"short headline","summary":"honest conversational answer under 90 words","score":8,"critique":[{{"category":"Fit","observation":"...","suggestion":"..."}}],"voice_script":"Natural spoken version under 90 words"}}
@@ -828,15 +1012,16 @@ Provide exactly five critique rows, covering fit, color, proportion, occasion, a
         audio = generate_jessica_audio(voice_script)
     except Exception as error:
         logger.exception("ElevenLabs audio generation failed")
-        raise HTTPException(status_code=502, detail="Jessica's voice response could not be generated. Check provider configuration and try again.") from error
-    audio_id = save_media(user["id"], audio, "audio/mpeg", ".mp3")
+        audio_id = None
+    else:
+        audio_id = save_media(user["id"], audio, "audio/mpeg", ".mp3")
     return {
         "mode": mode_names[mode_key],
         "verdict": verdict,
         "summary": summary,
         "score": score,
         "critique": critique,
-        "audio_url": f"/api/media/{audio_id}",
+        "audio_url": f"/api/media/{audio_id}" if audio_id else None,
     }
 
 
