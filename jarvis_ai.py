@@ -9,13 +9,21 @@ from google.genai import types
 
 load_dotenv()
 
+GEMINI_TIMEOUT_MS = 40_000
+
 
 @lru_cache(maxsize=1)
 def get_gemini_client():
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:
         raise RuntimeError("GEMINI_API_KEY is not configured in the environment.")
-    return genai.Client(api_key=api_key)
+    return genai.Client(
+        api_key=api_key,
+        http_options=types.HttpOptions(
+            timeout=GEMINI_TIMEOUT_MS,
+            retry_options=types.HttpRetryOptions(attempts=1),
+        ),
+    )
 
 
 @lru_cache(maxsize=1)

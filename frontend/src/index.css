@@ -158,10 +158,20 @@ a { color: inherit; }
 .inspo-search > div { display: flex; gap: 8px; }
 .inspo-search input { min-width: 0; flex: 1; padding: 11px; border: 1px solid #d8cec4; background: #fff; font-size: 11px; }
 .inspo-search .button { min-height: 38px; padding: 0 13px; font-size: 8px; }
-.inspo-results { margin-top: 28px; }
-.inspo-results-heading { display: flex; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
-.inspo-results-heading strong { color: #292326; font-weight: 500; letter-spacing: 0; text-align: right; }
-.inspo-result-image-link { display: block; }
+.pinterest-carousel { min-width: 0; margin: 15px 0 18px; padding: 12px; border: 1px solid #e8e0d7; background: #f9f6f1; }
+.pinterest-carousel-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
+.pinterest-carousel-heading>div:first-child { display: flex; flex-direction: column; gap: 4px; }
+.pinterest-carousel-count { color: #8a7b78; font-size: 7px; letter-spacing: .1em; }
+.pinterest-carousel-controls { display: flex; gap: 5px; }
+.pinterest-carousel-controls button { display: grid; place-items: center; width: 27px; height: 27px; border: 1px solid #d9cec4; border-radius: 50%; background: #fff; color: #641e35; }
+.pinterest-carousel-track { display: flex; gap: 10px; overflow-x: auto; padding: 1px 1px 8px; scroll-snap-type: x mandatory; scrollbar-color: #b7a3a2 transparent; scrollbar-width: thin; }
+.pinterest-carousel-card { position: relative; display: flex; flex: 0 0 clamp(132px, 22%, 176px); flex-direction: column; overflow: hidden; scroll-snap-align: start; border: 1px solid #e4dbd1; background: #fff; color: #292326; text-decoration: none; }
+.pinterest-carousel-card img { display: block; width: 100%; height: 178px; object-fit: cover; background: #e8ded0; }
+.pinterest-carousel-rank { margin: 8px 8px 0; color: #806f70; font-size: 7px; font-weight: 700; letter-spacing: .1em; }
+.pinterest-carousel-title { display: -webkit-box; min-height: 32px; margin: 5px 8px 7px; overflow: hidden; font-size: 9px; line-height: 1.4; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+.pinterest-carousel-popularity { display: flex; align-items: center; gap: 4px; margin: 0 8px 8px; color: #762b46; font-size: 7px; font-weight: 700; letter-spacing: .06em; }
+.pinterest-carousel-empty { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 66px; padding: 12px; border: 1px dashed #d9cec4; color: #786d6b; font-size: 9px; }
+.pinterest-carousel-empty a { display: inline-flex; flex: 0 0 auto; align-items: center; gap: 5px; color: #641e35; font-size: 7px; font-weight: 700; letter-spacing: .08em; text-decoration: none; }
 .pin-card > a:last-child { display: inline-flex; align-items: center; gap: 4px; margin: 8px 0 4px; color: #641e35; font-size: 8px; letter-spacing: .08em; text-decoration: none; }
 .live-call-toggle { display: inline-flex; align-items: center; justify-content: center; gap: 7px; min-height: 34px; padding: 0 12px; border: 0; border-radius: 999px; background: #641e35; color: #fff; font-size: 8px; font-weight: 700; letter-spacing: .08em; white-space: nowrap; }
 .live-call-toggle:hover { background: #481426; }

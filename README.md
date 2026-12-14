@@ -4,7 +4,7 @@ JARVIS pairs the existing Streamlit styling demo with a FastAPI service and a Re
 
 ## Configuration
 
-JARVIS is a women-only personal styling app. The backend reads `GEMINI_API_KEY`, `ELEVENLABS_API_KEY`, and `JESSICA_VOICE_ID` from `.env`. For Google login, set `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `BACKEND_URL`, and `FRONTEND_URL`. For Pinterest-only inspiration, optionally set `SERPAPI_KEY`; without it, JARVIS uses public Pinterest search directly and never mixes in Pexels, Unsplash, Google Images, or generated fashion photos. Keep `.env` private and never expose provider secrets.
+JARVIS is a women-only personal styling app. The backend reads `GEMINI_API_KEY`, `ELEVENLABS_API_KEY`, and `JESSICA_VOICE_ID` from `.env`. For Google login, set `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `BACKEND_URL`, and `FRONTEND_URL`. Pinterest inspiration requires `SERPER_API_KEY`; results are restricted to Pinterest pin pages and Pinterest-hosted images. Without it, the app links to Pinterest search but cannot show pin results. Keep `.env` private and never expose provider secrets.
 
 ## Run locally
 
@@ -25,7 +25,7 @@ Add the public frontend HTTPS origin to the Google OAuth Web client as an author
 
 - `POST /api/auth/register`, `POST /api/auth/login`, `POST /api/auth/google`, and `POST /api/auth/logout` manage local and Google accounts and bearer sessions.
 - `POST /api/style-me` generates three budget-validated looks with itemized estimates and retailer search links.
-- `GET /api/inspiration/search?q=...` finds portrait outfit images and source links for the Pinterest Inspo board.
+- `GET /api/inspiration/search?q=...` finds Pinterest image-search results and source links for the Pinterest Inspo board; it requires `SERPER_API_KEY`.
 - `POST /api/outfit-check` accepts an image and stylist mode, then returns critique data and Jessica's protected MP3 URL.
 - `POST /api/assistant/chat` powers Jessica's voice concierge, guided walkthroughs, quick replies, and validated UI actions.
 - Authenticated profile, wardrobe, inspiration-pin, and saved-look routes provide user-scoped persistent storage.

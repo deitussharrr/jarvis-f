@@ -3,6 +3,26 @@ from types import SimpleNamespace
 import jarvis_ai
 
 
+def test_gemini_client_bounds_requests(monkeypatch):
+    options = {}
+
+    def fake_client(**kwargs):
+        options.update(kwargs)
+        return object()
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setattr(jarvis_ai.genai, "Client", fake_client)
+    jarvis_ai.get_gemini_client.cache_clear()
+    try:
+        jarvis_ai.get_gemini_client()
+    finally:
+        jarvis_ai.get_gemini_client.cache_clear()
+
+    http_options = options["http_options"]
+    assert http_options.timeout == 40_000
+    assert http_options.retry_options.attempts == 1
+
+
 def test_generate_text_keeps_json_mode_when_falling_back(monkeypatch):
     calls = []
 

@@ -16,7 +16,7 @@ from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional
-from urllib.parse import quote_plus, urlencode, urlparse
+from urllib.parse import quote, quote_plus, urlencode, urlparse
 
 import httpx
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
@@ -46,9 +46,9 @@ DEFAULT_PROFILE = {
 }
 ASSISTANT_TABS = {"home", "style", "check", "inspo", "wardrobe", "saved", "profile"}
 SHOP_SEARCH_URLS = {
-    "Myntra": "https://www.myntra.com/search?q={query}",
+    "Myntra": "https://www.myntra.com/{myntra_slug}?rawQuery={raw_query}",
     "Ajio": "https://www.ajio.com/search/?text={query}",
-    "Savana": "https://www.savana.com/search?q={query}",
+    "Savana": "https://www.savana.com/search/result/{raw_query}?source=1",
     "Zara": "https://www.zara.com/in/en/search?searchTerm={query}",
     "H&M": "https://www2.hm.com/en_in/search-results.html?q={query}",
 }
@@ -141,15 +141,6 @@ allowed_origins = [
     "https://jarvis-api.luxera.digital",
     "http://localhost:8001",
 ]
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=allowed_origins,
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-
 @contextmanager
 def database():
     DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -431,9 +422,6 @@ def validate_style_looks(payload: Any, budget: int):
     looks = payload.get("looks") if isinstance(payload, dict) else None
     if not isinstance(looks, list) or len(looks) != 3:
         raise HTTPException(status_code=502, detail="Stylist did not return exactly three looks.")
-    shops = {
-        shop: template for shop, template in SHOP_SEARCH_URLS.items()
-    }
     result = []
     for index, look in enumerate(looks, start=1):
         if not isinstance(look, dict) or not isinstance(look.get("items"), list) or not look["items"]:
@@ -449,16 +437,13 @@ def validate_style_looks(payload: Any, budget: int):
             if not name or not search_term or not isinstance(price, int) or price <= 0:
                 raise HTTPException(status_code=502, detail=f"Look {index} has an invalid item or INR price.")
             total += price
-            encoded = quote_plus(search_term)
             items.append(
                 {
                     "name": name,
                     "category": str(item.get("category", "")).strip(),
                     "price_inr": price,
                     "search_term": search_term,
-                    "shopping_links": {
-                        shop: template.format(query=encoded) for shop, template in shops.items()
-                    },
+                    "shopping_links": shopping_links_for(search_term),
                 }
             )
         if total > budget:
@@ -511,70 +496,60 @@ def _inspiration_result(title: str, image_url: str, source_url: str, provider: s
     }
 
 
+def shopping_links_for(search_term: str):
+    encoded = quote_plus(search_term)
+    raw_query = quote(search_term, safe="")
+    myntra_slug = quote(re.sub(r"\s+", "-", search_term.strip()).lower(), safe="-")
+    return {
+        shop: template.format(
+            query=encoded,
+            raw_query=raw_query,
+            myntra_slug=myntra_slug,
+        )
+        for shop, template in SHOP_SEARCH_URLS.items()
+    }
+
+
 def fallback_inspiration_image(query: str):
     return ""
 
 
 def fetch_outfit_inspiration(query: str):
-    """Return women's fashion inspiration only from Pinterest."""
+    """Return Pinterest-only image results from Serper's image search."""
     query = " ".join(query.split())[:240] or "women fashion outfit"
-    pinterest_query = f"{query} women's outfit"
-    serpapi_key = os.getenv("SERPAPI_KEY")
+    pinterest_query = f"{query} Pinterest women's outfit"
+    serper_api_key = os.getenv("SERPER_API_KEY")
 
-    if serpapi_key:
-        try:
-            response = httpx.get(
-                "https://serpapi.com/search.json",
-                params={"engine": "pinterest", "q": pinterest_query, "api_key": serpapi_key, "num": 12},
-                timeout=7.0,
-            )
-            response.raise_for_status()
-            data = response.json()
-            entries = data.get("pinterest_results", []) if isinstance(data, dict) else []
-            results = []
-            for entry in entries:
-                if not isinstance(entry, dict):
-                    continue
-                result = _inspiration_result(
-                    str(entry.get("title") or entry.get("name") or query),
-                    str(entry.get("image_url") or entry.get("original") or entry.get("thumbnail") or ""),
-                    str(entry.get("link") or entry.get("pin_url") or entry.get("source") or ""),
-                    "Pinterest",
-                )
-                if result:
-                    results.append(result)
-            if results:
-                return results[:12]
-        except (httpx.HTTPError, ValueError, TypeError):
-            logger.warning("SerpApi Pinterest image search failed.")
+    if not serper_api_key:
+        logger.warning("Pinterest inspiration requires SERPER_API_KEY.")
+        return []
 
     try:
-        response = httpx.get(
-            "https://www.pinterest.com/search/pins/",
-            params={"q": pinterest_query},
-            headers={"Accept": "application/json", "User-Agent": "JARVIS-Stylist/1.0"},
+        response = httpx.post(
+            "https://google.serper.dev/images",
+            json={"q": pinterest_query, "num": 12},
+            headers={"X-API-KEY": serper_api_key},
             timeout=7.0,
         )
         response.raise_for_status()
-        html = getattr(response, "text", "")
+        data = response.json()
+        entries = data.get("images", []) if isinstance(data, dict) else []
         results = []
-        image_urls = re.findall(r'https://i\.pinimg\.com/(?:originals|[0-9]+x)/[^"\\<>]+', html)
-        pin_urls = re.findall(r'https://www\.pinterest\.com/pin/[0-9]+/?', html)
-        for index, image_url in enumerate(dict.fromkeys(image_urls)):
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
             result = _inspiration_result(
-                f"{query} — women's Pinterest inspiration",
-                image_url.replace("\\u002F", "/").replace("\\/", "/"),
-                pin_urls[index] if index < len(pin_urls) else f"https://www.pinterest.com/search/pins/?q={quote_plus(pinterest_query)}",
+                str(entry.get("title") or query),
+                str(entry.get("imageUrl") or entry.get("image_url") or ""),
+                str(entry.get("link") or entry.get("source_url") or ""),
                 "Pinterest",
             )
             if result:
                 results.append(result)
-        if results:
-            return results[:12]
+        return results[:12]
     except (httpx.HTTPError, ValueError, TypeError):
-        logger.warning("Pinterest public search failed.")
-
-    return []
+        logger.warning("Serper Pinterest image search failed.")
+        return []
 
 
 def row_to_dict(row):
@@ -951,7 +926,8 @@ Fit/style preferences: {preferences}
 Return ONLY this JSON shape:
 {{"looks":[{{"id":"look-1","name":"...","aesthetic":"...","items":[{{"name":"...","category":"...","price_inr":1200,"search_term":"specific Indian shopping search terms"}}],"styling_notes":["..."]}}]}}
 Each look must have realistic positive integer INR prices; the sum of its item prices must not exceed the budget.
-Use weather-appropriate fabrics and actionable styling notes. Do not invent product URLs; the app adds live retailer search links.
+For each item, write a concise, retailer-agnostic search_term for Myntra, Ajio, Savana, Zara, and H&M. Include the exact garment type and its distinguishing color, fabric or texture, silhouette, and relevant details such as neckline, sleeve, rise, or length. Prefer an exact visual match; otherwise describe the closest purchasable equivalent. Avoid vague aesthetic-only or whole-outfit searches, and do not invent brands, SKUs, or product URLs.
+Use weather-appropriate fabrics and actionable styling notes. The app adds live retailer search links from each item's search_term.
 """
     try:
         raw = generate_text([prompt], "You are JARVIS, an honest Indian personal stylist. Return valid JSON only.")
@@ -967,8 +943,9 @@ Use weather-appropriate fabrics and actionable styling notes. Do not invent prod
     with ThreadPoolExecutor(max_workers=3) as executor:
         inspiration_results = list(executor.map(fetch_outfit_inspiration, search_queries))
     for look, inspiration in zip(looks, inspiration_results):
-        if inspiration:
-            look.update(inspiration[0])
+        pinterest_query = f"{look['name']} {look['aesthetic']} women's {body.occasion} outfit {body.city}"
+        look["inspirations"] = inspiration
+        look["pinterest_search_url"] = f"https://www.pinterest.com/search/pins/?q={quote_plus(pinterest_query)}"
     return {
         "looks": looks,
         "occasion": body.occasion,
@@ -981,9 +958,10 @@ Use weather-appropriate fabrics and actionable styling notes. Do not invent prod
 @app.get("/api/inspiration/search")
 def search_inspiration(q: str = Query(min_length=2, max_length=240), _user: dict = Depends(current_user)):
     results = fetch_outfit_inspiration(q)
-    if not results:
-        raise HTTPException(status_code=502, detail="No outfit inspiration images are available right now.")
-    return {"results": results}
+    return {
+        "results": results,
+        "search_url": f"https://www.pinterest.com/search/pins/?q={quote_plus(q)}",
+    }
 
 
 @app.post("/api/outfit-check")
@@ -1198,6 +1176,11 @@ def list_saved_looks(user: dict = Depends(current_user)):
     saved_looks = []
     for row in rows:
         look = json.loads(row["look_json"])
+        for item in look.get("items") or []:
+            if isinstance(item, dict):
+                search_term = str(item.get("search_term") or item.get("name") or "").strip()
+                if search_term:
+                    item["shopping_links"] = shopping_links_for(search_term)
         if not look.get("image_url"):
             query = f"{look.get('name', row['title'])} {look.get('aesthetic', '')} fashion outfit"
             inspiration = fetch_outfit_inspiration(query)
@@ -1251,3 +1234,13 @@ def delete_saved_look(look_id: str, user: dict = Depends(current_user)):
     with database() as connection:
         connection.execute("DELETE FROM saved_looks WHERE id = ? AND user_id = ?", (look_id, user["id"]))
     return None
+
+
+fastapi_app = app
+app = CORSMiddleware(
+    app=fastapi_app,
+    allow_origins=allowed_origins,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)

@@ -452,13 +452,44 @@ function StyleView({ token, notify, uiCommand, onUiCommandHandled, onGuideMe, on
   );
 }
 
+function PinterestCarousel({ items, searchUrl, label = "PINTEREST PICKS" }) {
+  const carouselRef = useRef(null);
+  return (
+    <section className="pinterest-carousel" aria-label="Pinterest inspiration">
+      <div className="pinterest-carousel-heading">
+        <div><span className="eyebrow">{label}</span><span className="pinterest-carousel-count">{items.length ? `${items.length} PINS · TOP RANKED RESULTS` : "PINTEREST INSPIRATION"}</span></div>
+        <div className="pinterest-carousel-controls">
+          <button type="button" aria-label="Previous Pinterest pins" onClick={() => carouselRef.current?.scrollBy({ left: -220, behavior: "smooth" })}><ArrowLeft size={14} /></button>
+          <button type="button" aria-label="Next Pinterest pins" onClick={() => carouselRef.current?.scrollBy({ left: 220, behavior: "smooth" })}><ArrowRight size={14} /></button>
+        </div>
+      </div>
+      {items.length ? (
+        <div className="pinterest-carousel-track" ref={carouselRef}>
+          {items.map((pin, index) => (
+            <a className="pinterest-carousel-card" href={pin.source_url} target="_blank" rel="noreferrer" key={`${pin.image_url}-${index}`}>
+              <img src={pin.image_url} alt={pin.title} loading="lazy" onError={(event) => event.currentTarget.remove()} />
+              <span className="pinterest-carousel-rank">#{index + 1} TOP MATCH</span>
+              <span className="pinterest-carousel-title">{pin.title}</span>
+              {Number.isFinite(pin.popularity_count) && <span className="pinterest-carousel-popularity"><Heart size={11} /> {pin.popularity_count.toLocaleString("en-IN")} SAVES</span>}
+            </a>
+          ))}
+        </div>
+      ) : (
+        <div className="pinterest-carousel-empty">
+          <span>Top Pinterest picks are temporarily unavailable.</span>
+          <a href={searchUrl} target="_blank" rel="noreferrer">BROWSE THIS LOOK ON PINTEREST <ArrowUpRight size={12} /></a>
+        </div>
+      )}
+    </section>
+  );
+}
+
 function LookCard({ look, index, onSave }) {
   return (
     <article className={`look-card look-card-${index + 1}`}>
-      <img className="look-card-image" src={look.image_url} alt={look.title || look.name} loading="lazy" />
-      {look.source_url && <a className="look-inspiration-link" href={look.source_url} target="_blank" rel="noreferrer">VIEW ON PINTEREST / INSPO <ArrowUpRight size={12} /></a>}
       <div className="look-card-top"><span>LOOK 0{index + 1} / {look.aesthetic || "THE EDIT"}</span><button onClick={() => onSave(look)} aria-label={`Save ${look.name}`}><Bookmark size={16} /></button></div>
       <div className="look-card-heading"><h3>{look.name}</h3><strong>₹{look.total_price_inr.toLocaleString("en-IN")}</strong></div>
+      <PinterestCarousel items={look.inspirations || []} searchUrl={look.pinterest_search_url} />
       <div className="look-items">{look.items.map((item, itemIndex) => <div className="look-item" key={`${item.name}-${itemIndex}`}><div className="look-item-mark">{String(itemIndex + 1).padStart(2, "0")}</div><div className="look-item-info"><strong>{item.name}</strong><span>{item.category}</span><div className="item-shop-links">{retailers.map((shop) => <a key={shop} href={item.shopping_links?.[shop]} target="_blank" rel="noreferrer">{shop}<ArrowUpRight size={9} /></a>)}</div></div><b>₹{item.price_inr.toLocaleString("en-IN")}</b></div>)}</div>
       {look.styling_notes?.length > 0 && <p className="look-note"><Sparkles size={14} />{look.styling_notes.join(" ")}</p>}
       <button className="save-look-button" onClick={() => onSave(look)}><Heart size={14} /> SAVE THIS LOOK</button>
@@ -575,6 +606,7 @@ function InspirationView({ token }) {
   const [pins, setPins] = useState([]);
   const [query, setQuery] = useState("");
   const [searchResults, setSearchResults] = useState([]);
+  const [searchUrl, setSearchUrl] = useState("");
   const [searchError, setSearchError] = useState("");
   const [searchBusy, setSearchBusy] = useState(false);
   const [title, setTitle] = useState("");
@@ -617,6 +649,7 @@ function InspirationView({ token }) {
     try {
       const result = await searchInspiration(query.trim(), token);
       setSearchResults(result.results);
+      setSearchUrl(result.search_url);
     } catch (reason) {
       setSearchError(reason.message);
     } finally {
@@ -639,7 +672,7 @@ function InspirationView({ token }) {
                 ? <img className="pin-image" src={pin.image_url} alt={pin.title} loading="lazy" />
                 : <div className="pin-image pin-empty-image"><Bookmark size={22} /><span>Pinterest inspiration</span></div>}
             <div className="pin-card-meta"><h3>{pin.title}</h3><button onClick={() => remove(pin.id)} aria-label={`Remove ${pin.title}`}><X size={15} /></button></div>{pin.notes && <p>{pin.notes}</p>}{pin.source_url && <a href={pin.source_url} target="_blank" rel="noreferrer">OPEN ORIGINAL <ArrowUpRight size={11} /></a>}</article>)}</div> : <div className="board-empty"><div className="empty-image-mark"><ImagePlus size={22} strokeWidth={1} /></div><h3>A blank canvas<br />is a lovely start.</h3><p>Your inspiration pins stay private, safe, and yours.</p><span>NO PINS YET · ADD ONE TO BEGIN</span></div>}
-          {searchResults.length > 0 && <section className="inspo-results"><div className="inspo-results-heading"><span>LIVE SEARCH / {searchResults.length} EDITORIAL FINDS</span><strong>{query}</strong></div><div className="pin-grid">{searchResults.map((item, index) => <article className={`pin-card pin-${index % 3}`} key={`${item.image_url}-${index}`}><a className="inspo-result-image-link" href={item.source_url} target="_blank" rel="noreferrer"><img className="pin-image" src={item.image_url} alt={item.title} loading="lazy" /></a><div className="pin-card-meta"><h3>{item.title}</h3></div><a href={item.source_url} target="_blank" rel="noreferrer">VIEW ON {item.provider === "Pinterest" ? "PINTEREST" : "INSPO"} <ArrowUpRight size={11} /></a></article>)}</div></section>}
+          {searchUrl && <PinterestCarousel items={searchResults} searchUrl={searchUrl} label={`PINTEREST PICKS · ${query}`} />}
         </div>
       </div>
     </section>

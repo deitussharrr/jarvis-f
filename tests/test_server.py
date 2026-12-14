@@ -16,7 +16,7 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "UPLOAD_DIR", data_dir / "media")
     monkeypatch.setattr(server, "DATABASE_PATH", data_dir / "jarvis.sqlite3")
     server.init_db()
-    with TestClient(server.app) as test_client:
+    with TestClient(server.fastapi_app) as test_client:
         yield test_client
 
 
@@ -151,12 +151,17 @@ def make_looks(prices=(500, 700, 900)):
 
 def test_style_me_returns_three_budgeted_shoppable_looks(client, monkeypatch):
     monkeypatch.setattr(server, "generate_text", lambda *_args, **_kwargs: json.dumps(make_looks()))
-    monkeypatch.setattr(server, "fetch_outfit_inspiration", lambda query: [{
-        "title": query,
-        "image_url": "https://images.example.com/look.jpg",
-        "source_url": "https://www.pinterest.com/pin/123",
-        "provider": "Pinterest",
-    }])
+    inspiration = [
+        {
+            "title": f"Popular look {index}",
+            "image_url": f"https://i.pinimg.com/736x/12/ab/34/pin-{index}.jpg",
+            "source_url": f"https://www.pinterest.com/pin/{index}",
+            "provider": "Pinterest",
+            "popularity_count": 2500 - index,
+        }
+        for index in range(2)
+    ]
+    monkeypatch.setattr(server, "fetch_outfit_inspiration", lambda _query: inspiration)
     token = register(client)
     response = client.post(
         "/api/style-me",
@@ -174,10 +179,12 @@ def test_style_me_returns_three_budgeted_shoppable_looks(client, monkeypatch):
     result = response.json()
     assert len(result["looks"]) == 3
     assert all(look["total_price_inr"] <= 2500 for look in result["looks"])
-    assert all(look["image_url"] and look["source_url"] for look in result["looks"])
+    assert all(look["inspirations"] == inspiration for look in result["looks"])
+    assert all("pinterest.com/search/pins" in look["pinterest_search_url"] for look in result["looks"])
     assert set(result["looks"][0]["items"][0]["shopping_links"]) == set(server.SHOP_SEARCH_URLS)
-    assert result["looks"][0]["image_url"] == "https://images.example.com/look.jpg"
-    assert result["looks"][0]["source_url"].startswith("https://www.pinterest.com/")
+    links = result["looks"][0]["items"][0]["shopping_links"]
+    assert links["Myntra"] == "https://www.myntra.com/piece-1?rawQuery=piece%201"
+    assert links["Savana"] == "https://www.savana.com/search/result/piece%201?source=1"
 
 
 def test_style_me_rejects_ai_looks_that_break_budget(client, monkeypatch):
@@ -191,6 +198,23 @@ def test_style_me_rejects_ai_looks_that_break_budget(client, monkeypatch):
 
     assert response.status_code == 502
     assert "exceeds" in response.json()["detail"]
+
+
+def test_cors_headers_cover_unhandled_api_errors(client, monkeypatch):
+    token = register(client, "cors-error@example.com")
+
+    def fail_generation(*_args, **_kwargs):
+        raise ValueError("simulated unhandled provider failure")
+
+    monkeypatch.setattr(server, "generate_text", fail_generation)
+    response = TestClient(server.app, raise_server_exceptions=False).post(
+        "/api/style-me",
+        headers={**auth(token), "Origin": "https://jarvis.luxera.digital"},
+        json={"occasion": "Dinner", "aesthetic": "Minimalist", "budget_inr": 2500},
+    )
+
+    assert response.status_code == 500
+    assert response.headers["access-control-allow-origin"] == "https://jarvis.luxera.digital"
 
 
 def test_inspiration_search_returns_real_image_and_source_links(client, monkeypatch):
@@ -208,6 +232,7 @@ def test_inspiration_search_returns_real_image_and_source_links(client, monkeypa
     assert response.status_code == 200
     assert response.json()["results"][0]["image_url"] == results[0]["image_url"]
     assert response.json()["results"][0]["source_url"] == results[0]["source_url"]
+    assert response.json()["search_url"].startswith("https://www.pinterest.com/search/pins/")
 
 
 def test_unillustrated_user_pins_receive_portrait_fallback_and_source(client):
@@ -253,53 +278,83 @@ def test_legacy_saved_looks_are_enriched_with_fetched_images(client, monkeypatch
     assert len(fetches) == 1
 
 
-def test_fetch_outfit_inspiration_prefers_pinterest_serp_results(monkeypatch):
-    monkeypatch.setenv("SERPAPI_KEY", "test-serp-key")
-    requested_engines = []
+def test_saved_looks_refresh_retailer_search_links(client):
+    token = register(client, "saved-search-links@example.com")
+    client.post(
+        "/api/saved-looks",
+        headers=auth(token),
+        json={
+            "title": "Linen edit",
+            "look": {
+                "name": "Linen edit",
+                "image_url": "https://i.pinimg.com/736x/12/ab/34/pin.jpg",
+                "items": [{
+                    "name": "White linen shirt",
+                    "search_term": "white linen shirt women",
+                    "shopping_links": {
+                        "Myntra": "https://www.myntra.com/search?q=old",
+                        "Savana": "https://www.savana.com/search?q=old",
+                    },
+                }],
+            },
+        },
+    )
+
+    saved = client.get("/api/saved-looks", headers=auth(token)).json()["looks"][0]["look"]
+    links = saved["items"][0]["shopping_links"]
+
+    assert links["Myntra"] == "https://www.myntra.com/white-linen-shirt-women?rawQuery=white%20linen%20shirt%20women"
+    assert links["Savana"] == "https://www.savana.com/search/result/white%20linen%20shirt%20women?source=1"
+
+
+def test_fetch_outfit_inspiration_uses_serper_and_keeps_only_pinterest(monkeypatch):
+    monkeypatch.setenv("SERPER_API_KEY", "test-serper-key")
+    requests = []
 
     class FakeResponse:
         def raise_for_status(self):
             return None
 
         def json(self):
-            return {"pinterest_results": [{
-                "title": "Editorial look",
-                "image_url": "https://i.pinimg.com/736x/12/ab/34/pin.jpg",
-                "link": "https://www.pinterest.com/pin/789",
-            }]}
+            return {"images": [
+                {
+                    "title": "First Pinterest look",
+                    "imageUrl": "https://i.pinimg.com/736x/12/ab/34/first.jpg",
+                    "link": "https://www.pinterest.com/pin/789",
+                },
+                {
+                    "title": "Non-Pinterest result",
+                    "imageUrl": "https://images.example.com/outfit.jpg",
+                    "link": "https://example.com/outfit",
+                },
+            ]}
 
-    def fake_get(_url, params, **_kwargs):
-        requested_engines.append(params["engine"])
+    def fake_post(url, json, headers, **_kwargs):
+        requests.append((url, json, headers))
         return FakeResponse()
 
-    monkeypatch.setattr(server.httpx, "get", fake_get)
+    monkeypatch.setattr(server.httpx, "post", fake_post)
 
     results = server.fetch_outfit_inspiration("editorial linen outfit")
 
-    assert requested_engines == ["pinterest"]
+    assert len(requests) == 1
+    assert requests[0][0] == "https://google.serper.dev/images"
+    assert "Pinterest" in requests[0][1]["q"]
+    assert requests[0][2]["X-API-KEY"] == "test-serper-key"
+    assert len(results) == 1
     assert results[0]["provider"] == "Pinterest"
-    assert results[0]["image_url"] == "https://i.pinimg.com/736x/12/ab/34/pin.jpg"
+    assert results[0]["title"] == "First Pinterest look"
 
 
-def test_pinterest_image_scraper_truncates_url_at_image_extension(monkeypatch):
-    monkeypatch.delenv("SERPAPI_KEY", raising=False)
+def test_pinterest_search_does_not_fetch_unranked_public_html(monkeypatch):
+    monkeypatch.delenv("SERPER_API_KEY", raising=False)
 
-    class FakeResponse:
-        text = (
-            '<img src="https://i.pinimg.com/originals/12/ab/34/pin.png">'
-            ")}.parentButton_E{border:var(--space-50) solid transparent"
-        )
+    def unexpected_request(*_args, **_kwargs):
+        raise AssertionError("search provider must not be called without its key")
 
-        def raise_for_status(self):
-            return None
+    monkeypatch.setattr(server.httpx, "post", unexpected_request)
 
-    monkeypatch.setattr(server.httpx, "get", lambda *_args, **_kwargs: FakeResponse())
-
-    results = server.fetch_outfit_inspiration("women linen outfit")
-
-    assert results[0]["image_url"] == "https://i.pinimg.com/originals/12/ab/34/pin.png"
-    assert results[0]["source_url"].startswith("https://www.pinterest.com/")
-    assert results[0]["provider"] == "Pinterest"
+    assert server.fetch_outfit_inspiration("women linen outfit") == []
 
 
 def test_pinterest_results_reject_non_pinterest_image_and_source():
@@ -317,17 +372,17 @@ def test_pinterest_results_reject_non_pinterest_image_and_source():
     ) is None
 
 
-def test_fetch_outfit_inspiration_falls_back_to_google_images(monkeypatch):
-    monkeypatch.setenv("SERPAPI_KEY", "test-serp-key")
+def test_fetch_outfit_inspiration_returns_empty_when_serper_has_no_results(monkeypatch):
+    monkeypatch.setenv("SERPER_API_KEY", "test-serper-key")
 
     class EmptyResponse:
         def raise_for_status(self):
             return None
 
         def json(self):
-            return {"pinterest_results": []}
+            return {"images": []}
 
-    monkeypatch.setattr(server.httpx, "get", lambda *_args, **_kwargs: EmptyResponse())
+    monkeypatch.setattr(server.httpx, "post", lambda *_args, **_kwargs: EmptyResponse())
 
     results = server.fetch_outfit_inspiration("editorial linen outfit")
 
@@ -335,12 +390,12 @@ def test_fetch_outfit_inspiration_falls_back_to_google_images(monkeypatch):
 
 
 def test_fetch_outfit_inspiration_uses_only_pinterest(monkeypatch):
-    monkeypatch.delenv("SERPAPI_KEY", raising=False)
+    monkeypatch.setenv("SERPER_API_KEY", "test-serper-key")
 
     def unavailable(*_args, **_kwargs):
         raise server.httpx.ConnectError("network unavailable")
 
-    monkeypatch.setattr(server.httpx, "get", unavailable)
+    monkeypatch.setattr(server.httpx, "post", unavailable)
 
     results = server.fetch_outfit_inspiration("soft tailoring")
 
