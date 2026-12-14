@@ -484,14 +484,30 @@ def validate_style_looks(payload: Any, budget: int):
     return result
 
 
+PINTEREST_IMAGE_URL = re.compile(
+    r"https://i\.pinimg\.com/(?:originals|[0-9]+x)/[A-Za-z0-9._/%-]+\.(?:jpe?g|png|webp)",
+    re.IGNORECASE,
+)
+
+
 def _inspiration_result(title: str, image_url: str, source_url: str, provider: str):
-    if not image_url or not is_http_url(image_url) or not is_http_url(source_url):
+    normalized_image_url = PINTEREST_IMAGE_URL.search(
+        image_url.replace("\\u002F", "/").replace("\\/", "/")
+    )
+    image_host = urlparse(normalized_image_url.group(0)).hostname if normalized_image_url else None
+    source_host = urlparse(source_url).hostname if is_http_url(source_url) else None
+    if (
+        not normalized_image_url
+        or image_host != "i.pinimg.com"
+        or not source_host
+        or not (source_host == "pinterest.com" or source_host.endswith(".pinterest.com"))
+    ):
         return None
     return {
         "title": title.strip() or "Editorial outfit inspiration",
-        "image_url": image_url,
+        "image_url": normalized_image_url.group(0),
         "source_url": source_url,
-        "provider": provider,
+        "provider": "Pinterest",
     }
 
 

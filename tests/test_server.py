@@ -264,7 +264,7 @@ def test_fetch_outfit_inspiration_prefers_pinterest_serp_results(monkeypatch):
         def json(self):
             return {"pinterest_results": [{
                 "title": "Editorial look",
-                "image_url": "https://images.example.com/pin.jpg",
+                "image_url": "https://i.pinimg.com/736x/12/ab/34/pin.jpg",
                 "link": "https://www.pinterest.com/pin/789",
             }]}
 
@@ -278,7 +278,43 @@ def test_fetch_outfit_inspiration_prefers_pinterest_serp_results(monkeypatch):
 
     assert requested_engines == ["pinterest"]
     assert results[0]["provider"] == "Pinterest"
-    assert results[0]["image_url"] == "https://images.example.com/pin.jpg"
+    assert results[0]["image_url"] == "https://i.pinimg.com/736x/12/ab/34/pin.jpg"
+
+
+def test_pinterest_image_scraper_truncates_url_at_image_extension(monkeypatch):
+    monkeypatch.delenv("SERPAPI_KEY", raising=False)
+
+    class FakeResponse:
+        text = (
+            '<img src="https://i.pinimg.com/originals/12/ab/34/pin.png">'
+            ")}.parentButton_E{border:var(--space-50) solid transparent"
+        )
+
+        def raise_for_status(self):
+            return None
+
+    monkeypatch.setattr(server.httpx, "get", lambda *_args, **_kwargs: FakeResponse())
+
+    results = server.fetch_outfit_inspiration("women linen outfit")
+
+    assert results[0]["image_url"] == "https://i.pinimg.com/originals/12/ab/34/pin.png"
+    assert results[0]["source_url"].startswith("https://www.pinterest.com/")
+    assert results[0]["provider"] == "Pinterest"
+
+
+def test_pinterest_results_reject_non_pinterest_image_and_source():
+    assert server._inspiration_result(
+        "Look",
+        "https://images.example.com/look.jpg",
+        "https://www.pinterest.com/pin/123",
+        "Pinterest",
+    ) is None
+    assert server._inspiration_result(
+        "Look",
+        "https://i.pinimg.com/736x/12/ab/34/pin.jpg",
+        "https://example.com/look",
+        "Pinterest",
+    ) is None
 
 
 def test_fetch_outfit_inspiration_falls_back_to_google_images(monkeypatch):
